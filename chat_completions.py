@@ -39,12 +39,11 @@ import datasets
 import dspy
 import argparse
 import asyncio
-from typing import List, TypedDict, Optional
+from typing import List, TypedDict, Optional, Any
 from pathlib import Path
 import json
 import gzip
-from tqdm.auto import tqdm
-
+from tqdm_tee import TeeTqdm as tqdm
 
 class Completion(dspy.Signature):
     """
@@ -90,7 +89,10 @@ async def do_single(
     temperature: float,
     top_p: float,
     prefix: str,
+    extra_params: Optional[str],
 ) -> None:
+    extra_params = parse_extra_params(extra_params)
+
     lm = dspy.LM(
         name,
         model_type="chat",
@@ -98,6 +100,7 @@ async def do_single(
         top_p=top_p,
         max_tokens=max_tokens,
         cache=False,
+        **extra_params
     )
     dspy.configure(lm=lm)
     out = await completion_cot.aforward(lang=lang, prefix=prefix)
@@ -248,7 +251,13 @@ async def do_bench(
     max_tokens: int,
     max_completions: int,
     top_p: float,
+    output_dir: str,
+    extra_params: Optional[str],
+    progress_log_file: Optional[str],
 ) -> None:
+    extra_params = parse_extra_params(extra_params)
+    print(extra_params)
+
     lm = dspy.LM(
         name,
         model_type="chat",
@@ -256,7 +265,9 @@ async def do_bench(
         top_p=top_p,
         max_tokens=max_tokens,
         cache=False,
+        **extra_params
     )
+
     dspy.configure(lm=lm)
 
     try:
@@ -269,15 +280,18 @@ async def do_bench(
         exit(1)
 
     problems = datasets.load_dataset(
-        "nuprl/MultiPL-E", f"{root_dataset}-{lang}", split="test"
+        "nuprl/MultiPL-E", f"{root_dataset}-{lang}", split="test[0:5]"
     )
 
-    output_dir = Path(
-        f"{root_dataset}-{lang}-{name_override or name}-{temperature}-reworded"
-    )
+    if output_dir:
+        output_dir = Path(output_dir)
+    else:
+        output_dir = Path(
+            f"{root_dataset}-{lang}-{name_override or name}-{temperature}-reworded"
+        )
     print(f"Output will be saved to {output_dir}")
     if not output_dir.exists():
-        output_dir.mkdir()
+        output_dir.mkdir(parents=True, exist_ok=True)
 
     sema = asyncio.Semaphore(num_concurrent)
 
@@ -298,7 +312,7 @@ async def do_bench(
 
     task_results = [asyncio.create_task(do_task(task)) for task in tasks]
 
-    for future in tqdm(asyncio.as_completed(task_results), total=len(task_results)):
+    for future in tqdm(asyncio.as_completed(task_results), progress_file=progress_log_file, total=len(task_results)):
         # result is the dictionary from do_task
         result = await future
         name = result["name"]
@@ -309,6 +323,15 @@ async def do_bench(
         else:
             append_result(problem_filename, result)
 
+
+def parse_extra_params(extra_params: Optional[str]) -> dict:
+    if extra_params is None:
+        return {}
+    try:
+        return json.loads(extra_params)
+    except Exception as e:
+        print(f"Error parsing extra_params: {e}")
+        exit(1)
 
 async def main() -> None:
     parser = argparse.ArgumentParser()
@@ -366,6 +389,30 @@ async def main() -> None:
         required=True,
         help="Maximum number of completions to generate",
     )
+    bench.add_argument(
+        "--extra-params",
+        type=str,
+        required=False,
+        help="Extra parameters to pass to the model, in JSON format",
+    )
+    bench.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="Directory to save the results"
+    )
+    bench.add_argument(
+        "--progress-log-file",
+        type=Path,
+        required=False,
+        help="File to save progress logs to"
+    )
+    # bench.add_argument(
+    #     "--progress-log-file",
+    #     type=Path,
+    #     required=False,
+    #     help="File to save progress logs to"
+    # )
 
     single.add_argument(
         "--name", type=str, required=True, help="Model name in LiteLLM format"
@@ -389,6 +436,11 @@ async def main() -> None:
     single.add_argument(
         "--prefix", type=str, required=True, help="Prefix of the program to complete"
     )
+    single.add_argument(
+        "--extra-params",
+        type=str,
+        required=False,
+        help="Extra parameters to pass to the model, in JSON format", )
 
     args = parser.parse_args()
     kwargs = dict(vars(args))
